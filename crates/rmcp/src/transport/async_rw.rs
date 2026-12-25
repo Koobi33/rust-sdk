@@ -99,7 +99,7 @@ pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
 }
 
 enum PendingErrorResponse {
-    Queue(Option<RequestId>),
+    Queue(ErrorData, Option<RequestId>),
     Flush,
 }
 
@@ -114,10 +114,10 @@ enum LineRead {
     Io(std::io::Error),
 }
 
-/// Correlatable identity recovered from the retained prefix of an oversized line.
+/// Correlatable identity recovered from an oversized line or from one that failed to parse.
 #[derive(Debug, PartialEq, Eq)]
 enum OversizedMessage {
-    /// A request with a complete `id` and `method`; reply with `-32600 Invalid request`.
+    /// A request with a complete `id` and `method`; answered with an error.
     Request(RequestId),
     /// A response (`result` or `error`) with a complete `id`; surface an error to
     /// the local caller waiting on that `id` without writing back to the peer.
@@ -266,7 +266,10 @@ where
         match message {
             Some(OversizedMessage::Request(id)) => Some(OversizedMessage::Request(id)),
             Some(OversizedMessage::Response(_)) | None => {
-                scanner.finish().map(OversizedMessage::Response)
+                // A request id seen only after the retained prefix stays unanswered.
+                scanner
+                    .finish()
+                    .filter(|message| matches!(message, OversizedMessage::Response(_)))
             }
         }
     }
@@ -311,6 +314,14 @@ fn oversized_message_from_prefix(prefix: &[u8]) -> Option<OversizedMessage> {
     } else {
         None
     }
+}
+
+/// Recover the id of a complete line that failed to parse, without decoding its strings or
+/// validating nested values.
+fn message_from_undecodable_line(line: &[u8]) -> Option<OversizedMessage> {
+    let mut scanner = OversizedResponseScanner::default();
+    scanner.feed(line);
+    scanner.finish()
 }
 
 #[derive(Default)]
@@ -441,16 +452,16 @@ impl OversizedResponseScanner {
         }
     }
 
-    fn finish(self) -> Option<RequestId> {
-        if self.invalid
-            || self.phase != ScannerPhase::Closed
-            || !self.has_response_field
-            || self.has_method
-            || self.id_buf.is_empty()
-        {
+    fn finish(self) -> Option<OversizedMessage> {
+        if self.invalid || self.phase != ScannerPhase::Closed || self.id_buf.is_empty() {
             return None;
         }
-        serde_json::from_slice::<RequestId>(self.id_buf.trim_ascii()).ok()
+        let id = serde_json::from_slice::<RequestId>(self.id_buf.trim_ascii()).ok()?;
+        match (self.has_method, self.has_response_field) {
+            (true, false) => Some(OversizedMessage::Request(id)),
+            (false, true) => Some(OversizedMessage::Response(id)),
+            _ => None,
+        }
     }
 
     fn step(&mut self, b: u8) {
@@ -715,11 +726,8 @@ where
             if let Some(state) = self.pending_error_response.as_mut() {
                 let mut write = self.write.lock().await;
                 let framed = write.as_mut()?;
-                if let PendingErrorResponse::Queue(id) = state {
-                    let response = TxJsonRpcMessage::<Role>::error(
-                        ErrorData::invalid_request("Invalid request", None),
-                        id.clone(),
-                    );
+                if let PendingErrorResponse::Queue(error, id) = state {
+                    let response = TxJsonRpcMessage::<Role>::error(error.clone(), id.clone());
                     if framed.feed(response).await.is_err() {
                         return None;
                     }
@@ -742,7 +750,10 @@ where
             match self.read_line().await {
                 LineRead::Line => {}
                 LineRead::Oversized(Some(OversizedMessage::Request(id))) => {
-                    self.pending_error_response = Some(PendingErrorResponse::Queue(Some(id)));
+                    self.pending_error_response = Some(PendingErrorResponse::Queue(
+                        ErrorData::invalid_request("Invalid request", None),
+                        Some(id),
+                    ));
                     continue;
                 }
                 LineRead::Oversized(Some(OversizedMessage::Response(id))) => {
@@ -775,32 +786,62 @@ where
                     continue;
                 }
                 try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive")
+                    .map_err(|error| (error, message_from_undecodable_line(line)))
             };
             self.line_buf.clear();
             self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
             match parsed {
                 Ok(Some(msg)) => return Some(msg),
                 Ok(None) => continue,
-                Err(JsonRpcMessageCodecError::Serde(e)) => {
+                Err((JsonRpcMessageCodecError::Serde(e), message)) => {
                     match e.classify() {
                         serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
-                            // The input isn't valid JSON, so there's no message id to correlate a
-                            // response to, and replying to invalid data can trigger an error storm
-                            // if the peer echoes the response back as more invalid data. This
-                            // matches the other official MCP SDKs, which ignore unparsable input.
-                            // See https://github.com/modelcontextprotocol/rust-sdk/issues/938
-                            tracing::debug!("Ignoring unparsable incoming message: {e}");
+                            // One bad value (half of a surrogate pair, invalid UTF-8, `NaN`) fails
+                            // the whole line, but its top-level id may still be readable. Answer
+                            // that id, or the side that sent the request waits forever.
+                            tracing::debug!("Failed to decode incoming message: {e}");
+                            match message {
+                                Some(OversizedMessage::Response(id)) => {
+                                    return Some(RxJsonRpcMessage::<Role>::error(
+                                        ErrorData::parse_error(
+                                            format!("Could not decode the response: {e}"),
+                                            None,
+                                        ),
+                                        Some(id),
+                                    ));
+                                }
+                                Some(OversizedMessage::Request(id)) => {
+                                    self.pending_error_response =
+                                        Some(PendingErrorResponse::Queue(
+                                            ErrorData::parse_error(
+                                                format!("Could not decode the request: {e}"),
+                                                None,
+                                            ),
+                                            Some(id),
+                                        ));
+                                }
+                                // Without an id there is nothing to correlate a response to, and
+                                // replying to invalid data can trigger an error storm if the peer
+                                // echoes the response back as more invalid data.
+                                // See https://github.com/modelcontextprotocol/rust-sdk/issues/938
+                                None => {
+                                    tracing::debug!("Ignoring unparsable incoming message: {e}");
+                                }
+                            }
                         }
                         serde_json::error::Category::Data | serde_json::error::Category::Io => {
                             // Well-formed JSON that doesn't match the expected message shape is a
                             // real protocol error rather than unparsable input, so surface it with
                             // an Invalid Request response instead of silently dropping it.
                             tracing::debug!("Protocol error on incoming message: {e}");
-                            self.pending_error_response = Some(PendingErrorResponse::Queue(None));
+                            self.pending_error_response = Some(PendingErrorResponse::Queue(
+                                ErrorData::invalid_request("Invalid request", None),
+                                None,
+                            ));
                         }
                     }
                 }
-                Err(e) => {
+                Err((e, _)) => {
                     tracing::error!("Error reading from stream: {}", e);
                     return None;
                 }
@@ -1462,6 +1503,68 @@ mod test {
             "expected no response to an unparsable message, got: {}",
             String::from_utf8_lossy(&reply_buf),
         );
+    }
+
+    #[cfg(feature = "client")]
+    #[rstest::rstest]
+    #[case::lone_surrogate(
+        br#"{"result":{"content":[{"type":"text","text":"cut \ud83d"}]},"jsonrpc":"2.0","id":7}"#
+    )]
+    #[case::nan(br#"{"jsonrpc":"2.0","id":7,"result":{"structuredContent":{"mean":NaN}}}"#)]
+    #[case::invalid_utf8(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"caf\xe9\"}]}}")]
+    #[tokio::test]
+    async fn undecodable_response_fails_its_request(#[case] line: &[u8]) {
+        use tokio::io::AsyncReadExt;
+
+        use crate::RoleClient;
+
+        let input = [line, b"\n"].concat();
+        let (writer, mut peer) = tokio::io::duplex(4096);
+        let mut transport = AsyncRwTransport::<RoleClient, _, _>::new(&input[..], writer);
+
+        let received = transport.receive().await.expect("the caller gets an error");
+        let received = serde_json::to_value(received).unwrap();
+        assert_eq!(received["id"], 7);
+        assert_eq!(received["error"]["code"], -32700);
+        assert!(transport.receive().await.is_none());
+
+        drop(transport);
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        assert!(bytes.is_empty(), "a bad response is not answered");
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn undecodable_request_gets_a_parse_error() {
+        use tokio::io::AsyncReadExt;
+
+        use crate::RoleServer;
+
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"echo","arguments":{"text":"cut \ud83d"}},"id":7}"#,
+            "\n",
+            // No id: a notification is still ignored.
+            r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"cut \ud83d"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"ping","id":8}"#,
+            "\n",
+        );
+        let (writer, mut peer) = tokio::io::duplex(4096);
+        let mut transport = AsyncRwTransport::<RoleServer, _, _>::new(input.as_bytes(), writer);
+
+        let next = transport
+            .receive()
+            .await
+            .expect("the next request survives");
+        assert_eq!(serde_json::to_value(next).unwrap()["id"], 8);
+
+        drop(transport);
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).expect("one reply");
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["error"]["code"], -32700);
     }
 
     #[cfg(feature = "server")]
