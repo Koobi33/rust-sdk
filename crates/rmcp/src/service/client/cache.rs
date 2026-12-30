@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use super::RoleClient;
@@ -162,14 +162,28 @@ struct CacheKey {
 struct CachedPeerResponse<T> {
     value: T,
     expires_at: Instant,
+    wall_expires_at: SystemTime,
     inserted_at: Instant,
     scope: CacheScope,
+}
+
+impl<T> CachedPeerResponse<T> {
+    /// Time left until the first of the two clocks reaches the expiry.
+    ///
+    /// `Instant` may stand still while the system sleeps, and the wall clock can
+    /// be set back.
+    fn remaining_ttl(&self, now: Instant) -> Duration {
+        let wall = self.wall_expires_at.duration_since(SystemTime::now());
+        self.expires_at
+            .saturating_duration_since(now)
+            .min(wall.unwrap_or_default())
+    }
 }
 
 impl<T: Clone + RemainingTtl> CachedPeerResponse<T> {
     fn fresh_value(&self, now: Instant) -> T {
         let mut value = self.value.clone();
-        value.set_remaining_ttl(self.expires_at.saturating_duration_since(now));
+        value.set_remaining_ttl(self.remaining_ttl(now));
         value
     }
 
@@ -305,7 +319,7 @@ impl<R: ServiceRole> Peer<R> {
         for ((partition, scope), key_to_remove) in partitions.into_iter().zip(&mut keys_to_remove) {
             let key = Self::cache_key(logical_key, partition);
             if let Some(entry) = cache.entries.get(&key) {
-                if entry.expires_at > now && entry.scope == scope {
+                if !entry.remaining_ttl(now).is_zero() && entry.scope == scope {
                     return (Some(entry), keys_to_remove);
                 }
                 if !cache.config.serve_stale_on_error {
@@ -366,6 +380,7 @@ impl<R: ServiceRole> Peer<R> {
         generation: CacheGeneration,
     ) {
         let now = Instant::now();
+        let wall_now = SystemTime::now();
         let mut cache = self.response_cache.write().await;
         if !cache.config.enabled || generation.0 != cache.generation {
             return;
@@ -378,7 +393,9 @@ impl<R: ServiceRole> Peer<R> {
         if ttl.is_zero() {
             return;
         }
-        let Some(expires_at) = now.checked_add(ttl) else {
+        let Some((expires_at, wall_expires_at)) =
+            now.checked_add(ttl).zip(wall_now.checked_add(ttl))
+        else {
             return;
         };
         let scope = cache_scope.unwrap_or(CacheScope::Private);
@@ -392,7 +409,9 @@ impl<R: ServiceRole> Peer<R> {
         };
 
         if !cache.config.serve_stale_on_error {
-            cache.entries.retain(|_, entry| entry.expires_at > now);
+            cache
+                .entries
+                .retain(|_, entry| !entry.remaining_ttl(now).is_zero());
         }
         cache.entries.remove(&opposite_key);
 
@@ -413,6 +432,7 @@ impl<R: ServiceRole> Peer<R> {
             CachedPeerResponse {
                 value,
                 expires_at,
+                wall_expires_at,
                 inserted_at: now,
                 scope,
             },
@@ -492,5 +512,50 @@ impl Peer<RoleClient> {
         let mut cache = self.response_cache.write().await;
         cache.generation = cache.generation.wrapping_add(1);
         cache.entries.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::ListToolsResult, service::AtomicU32RequestIdProvider};
+
+    const TTL_MS: u64 = 60 * 60 * 1000;
+    const TTL: Duration = Duration::from_millis(TTL_MS);
+
+    /// Caches an entry, moves its expiry with `edit`, and returns the `ttlMs` a
+    /// lookup then reports, or `None` if the entry has expired.
+    async fn reported_ttl_ms(
+        edit: impl FnOnce(&mut CachedPeerResponse<ServerResult>),
+    ) -> Option<u64> {
+        let (peer, _) =
+            Peer::<RoleClient>::new(Arc::new(AtomicU32RequestIdProvider::default()), None);
+        let result = ListToolsResult::with_all_items(Vec::new()).with_ttl_ms(TTL_MS);
+        let result = ServerResult::ListToolsResult(result);
+        peer.cache_response("key".to_owned(), result, Some(TTL_MS), None)
+            .await;
+        let mut cache = peer.response_cache.write().await;
+        edit(cache.entries.values_mut().next().unwrap());
+        drop(cache);
+        match peer.cached_response("key").await? {
+            ServerResult::ListToolsResult(result) => result.ttl_ms,
+            result => panic!("unexpected result: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn entry_ages_while_the_system_sleeps() {
+        // Sleep moves only the wall clock.
+        let ttl_ms = reported_ttl_ms(|entry| entry.wall_expires_at -= TTL / 2).await;
+        assert!(ttl_ms.unwrap() <= TTL_MS / 2, "ttl_ms = {ttl_ms:?}");
+
+        let ttl_ms = reported_ttl_ms(|entry| entry.wall_expires_at -= 2 * TTL).await;
+        assert_eq!(ttl_ms, None);
+    }
+
+    #[tokio::test]
+    async fn wall_clock_set_back_does_not_extend_an_entry() {
+        let ttl_ms = reported_ttl_ms(|entry| entry.wall_expires_at += TTL).await;
+        assert!(ttl_ms.unwrap() <= TTL_MS, "ttl_ms = {ttl_ms:?}");
     }
 }
